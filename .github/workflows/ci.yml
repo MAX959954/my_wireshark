@@ -8,7 +8,8 @@ on:
 jobs:
   format:
     name: clang-format
-    runs-on: ubuntu-latest
+    # pinned: newer images no longer ship clang-format-15
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -35,9 +36,18 @@ jobs:
             c_flags: "-fsanitize=address,undefined -fno-omit-frame-pointer -g -Wall -Wextra"
             cxx_flags: "-fsanitize=address,undefined -fno-omit-frame-pointer -g -Wall -Wextra"
             ld_flags: "-fsanitize=address,undefined"
+          - name: tsan
+            c_flags: "-fsanitize=thread -fno-omit-frame-pointer -g -O1 -Wall -Wextra"
+            cxx_flags: "-fsanitize=thread -fno-omit-frame-pointer -g -O1 -Wall -Wextra"
+            ld_flags: "-fsanitize=thread"
 
     steps:
       - uses: actions/checkout@v4
+
+      # TSan fails to start on recent kernels with high mmap ASLR entropy
+      - name: Lower ASLR entropy for TSan
+        if: matrix.name == 'tsan'
+        run: sudo sysctl vm.mmap_rnd_bits=28
 
       - name: Configure
         run: >

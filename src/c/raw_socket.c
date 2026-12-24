@@ -36,12 +36,10 @@ block fills up or tp_retire_blk_tov (our timeout, 200ms) expires, marks
 it TP_STATUS_USER and wakes us if we're asleep in poll(). We then drain
 as many frames as we like from that block with zero syscalls, and hand it
 back to the kernel (TP_STATUS_KERNEL) with a single memory write once
-we're done. The copy from the ring into the caller's buffer
-(raw_socket_recv's 'buf') still happens, to keep this module's API
-unchanged for its callers (capture_backend_linux.c, tests) - but the
-"kernel -> socket buffer -> our buffer" copy on EVERY packet is gone;
-only the "ring -> buf" copy remains, with zero syscalls as long as the
-ring has unread frames.
+we're done. raw_socket_next_frame() returns a pointer straight into the
+ring, so capture itself copies nothing. The one copy left in the program is
+main.cpp putting the frame into the queue for the printing thread, which
+has to happen because the kernel will reuse the block.
 
 TPACKET_V3 (rather than V1/V2) is used because frames within a block are
 packed back-to-back at variable length (via tp_next_offset) instead of
@@ -232,9 +230,25 @@ raw_socket_ctx_t* raw_socket_open(const char* device_name) {
     return ctx;
 }
 
-int raw_socket_recv(raw_socket_ctx_t* ctx, uint8_t* buf, uint32_t buf_len, uint32_t* out_ts_seconds,
-                    uint32_t* out_ts_microseconds) {
-    if (ctx == NULL || buf == NULL) {
+/* block_status is how the two sides pass a block back and forth, so it needs
+   ordering, not just a plain load/store: acquire makes the frames the kernel
+   wrote visible once we see TP_STATUS_USER, and release makes sure we are
+   done reading them before the kernel sees TP_STATUS_KERNEL. */
+static int rs_block_is_ours(const struct tpacket_block_desc* bd) {
+    return (__atomic_load_n(&bd->hdr.bh1.block_status, __ATOMIC_ACQUIRE) & TP_STATUS_USER) != 0;
+}
+
+/* Hands the current block back to the kernel and moves on to the next one. */
+static void rs_release_block(raw_socket_ctx_t* ctx, struct tpacket_block_desc* bd) {
+    __atomic_store_n(&bd->hdr.bh1.block_status, TP_STATUS_KERNEL, __ATOMIC_RELEASE);
+    ctx->cur_block = (ctx->cur_block + 1) % ctx->block_nr;
+    ctx->cur_pkt_idx = 0;
+    ctx->cur_num_pkts = 0;
+}
+
+int raw_socket_next_frame(raw_socket_ctx_t* ctx, const uint8_t** out_frame,
+                          uint32_t* out_ts_seconds, uint32_t* out_ts_microseconds) {
+    if (ctx == NULL || out_frame == NULL) {
         return -1;
     }
 
@@ -247,16 +261,22 @@ int raw_socket_recv(raw_socket_ctx_t* ctx, uint8_t* buf, uint32_t buf_len, uint3
         struct tpacket_block_desc* bd =
             (struct tpacket_block_desc*)rs_block_at(ctx, ctx->cur_block);
 
+        if (ctx->cur_num_pkts > 0 && ctx->cur_pkt_idx >= ctx->cur_num_pkts) {
+            /* The previous call returned this block's last frame. Only now,
+               when the caller has come back for the next one, is it safe to
+               let the kernel overwrite the block. */
+            rs_release_block(ctx, bd);
+            continue;
+        }
+
         if (ctx->cur_pkt_idx == 0) {
             /* Haven't started reading this block yet - first confirm it
                actually belongs to us (TP_STATUS_USER) rather than still
                being filled by the kernel. */
-            if (!(bd->hdr.bh1.block_status & TP_STATUS_USER)) {
-                /* poll() replaces the old recv()-timeout: sleep until the
-                   kernel either closes the current block (full, or via
-                   tp_retire_blk_tov) or our own timeout expires, then loop
-                   back up to re-check stop_requested - the same role the
-                   old 200ms EAGAIN used to play. */
+            if (!rs_block_is_ours(bd)) {
+                /* Sleep until the kernel either closes the current block
+                   (full, or via tp_retire_blk_tov) or our own timeout
+                   expires, then loop back up to re-check stop_requested. */
                 struct pollfd pfd;
                 pfd.fd = ctx->fd;
                 pfd.events = POLLIN;
@@ -275,17 +295,15 @@ int raw_socket_recv(raw_socket_ctx_t* ctx, uint8_t* buf, uint32_t buf_len, uint3
             if (ctx->cur_num_pkts == 0) {
                 /* Block closed on timeout with no packets at all (idle
                    interface) - hand it back to the kernel and move on. */
-                bd->hdr.bh1.block_status = TP_STATUS_KERNEL;
-                ctx->cur_block = (ctx->cur_block + 1) % ctx->block_nr;
+                rs_release_block(ctx, bd);
                 continue;
             }
         }
 
         struct tpacket3_hdr* hdr = (struct tpacket3_hdr*)((uint8_t*)bd + ctx->cur_pkt_offset);
-        const uint8_t* frame = (const uint8_t*)hdr + hdr->tp_mac;
-        uint32_t frame_len = hdr->tp_snaplen;
-        uint32_t copy_len = frame_len < buf_len ? frame_len : buf_len;
-        memcpy(buf, frame, copy_len);
+        uint32_t frame_len =
+            hdr->tp_snaplen < RAW_SOCKET_MAX_FRAME ? hdr->tp_snaplen : RAW_SOCKET_MAX_FRAME;
+        *out_frame = (const uint8_t*)hdr + hdr->tp_mac;
 
         if (out_ts_seconds != NULL) {
             *out_ts_seconds = hdr->tp_sec;
@@ -299,17 +317,8 @@ int raw_socket_recv(raw_socket_ctx_t* ctx, uint8_t* buf, uint32_t buf_len, uint3
         }
 
         ctx->cur_pkt_idx++;
-        if (ctx->cur_pkt_idx >= ctx->cur_num_pkts) {
-            /* Block fully drained - hand it back to the kernel and move
-               to the next one in the ring. */
-            bd->hdr.bh1.block_status = TP_STATUS_KERNEL;
-            ctx->cur_block = (ctx->cur_block + 1) % ctx->block_nr;
-            ctx->cur_pkt_idx = 0;
-        } else {
-            ctx->cur_pkt_offset += hdr->tp_next_offset;
-        }
-
-        return (int)copy_len;
+        ctx->cur_pkt_offset += hdr->tp_next_offset;
+        return (int)frame_len;
     }
 }
 
@@ -325,7 +334,8 @@ int raw_socket_get_stats(raw_socket_ctx_t* ctx, uint32_t* out_packets, uint32_t*
         return -1;
     }
 
-    *out_packets = stats.tp_packets;
+    /* tp_packets already includes tp_drops - see the header. */
+    *out_packets = stats.tp_packets - stats.tp_drops;
     *out_drops = stats.tp_drops;
     return 0;
 }

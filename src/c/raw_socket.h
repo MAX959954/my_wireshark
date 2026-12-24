@@ -44,22 +44,26 @@ typedef struct raw_socket_ctx raw_socket_ctx_t;
 
 raw_socket_ctx_t* raw_socket_open(const char* device_name);
 
-/* Distinct return code for "a stop was requested", from raw_socket_recv():
+/* Distinct return code for "a stop was requested", from raw_socket_next_frame():
    doesn't collide with a frame length (>= 0, 0 is a legitimate zero-length
    frame) or with -1 (error). */
 #define RAW_SOCKET_STOPPED (-2)
 
-/* receives one frame (blocking).
+/* Waits for the next frame (blocking) and points '*out_frame' at it, right
+   inside the ring shared with the kernel - nothing is copied. The frame
+   stays valid only until the next call on this ctx (or raw_socket_close()):
+   that call may hand its block back to the kernel, which then overwrites
+   it. Copy the bytes out if they have to live longer.
    Return value: >= 0 - frame length in bytes (0 is a legitimate zero-length
-   frame, not a stop signal); -1 - recv() error; RAW_SOCKET_STOPPED - a stop
+   frame, not a stop signal); -1 - poll() error; RAW_SOCKET_STOPPED - a stop
    was requested via raw_socket_request_stop(). */
-int raw_socket_recv(raw_socket_ctx_t* ctx, uint8_t* buf, uint32_t buf_len, uint32_t* out_ts_seconds,
-                    uint32_t* out_ts_microseconds);
+int raw_socket_next_frame(raw_socket_ctx_t* ctx, const uint8_t** out_frame,
+                          uint32_t* out_ts_seconds, uint32_t* out_ts_microseconds);
 
 /*
 Attaches a compiled BPF program (see capfilter.h) to the socket via
 SO_ATTACH_FILTER, so the kernel drops non-matching packets itself before
-raw_socket_recv() ever sees them - filtering happens in the kernel, not
+raw_socket_next_frame() ever sees them - filtering happens in the kernel, not
 in userspace. 'prog' is not retained (setsockopt copies the program into
 the kernel), so it can be freed with capfilter_free() right after this
 call returns. Returns 0/-1; the struct itself (linux/filter.h) isn't
@@ -78,6 +82,11 @@ whenever an incoming frame had nowhere to go because every block in the
 ring was still full (userspace too slow to keep up) - the one number that
 turns "the capture looked fine" into "the capture kept up with the wire,
 verified".
+
+'out_packets' counts only the frames that made it into the ring. The
+kernel's raw tp_packets counts every frame that passed the filter, dropped
+ones included (packet(7)), so the drops are subtracted here: the two outputs
+never overlap, and their sum is the total offered to the socket.
 
 Kernel semantics, not this function's: the counters reset to zero on
 every read, so the values written to 'out_packets' and 'out_drops' are
