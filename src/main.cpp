@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
     double elapsed_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
 
-    // tp_packets/tp_drops (see raw_socket_get_stats()) come straight from the
+    // These numbers (see raw_socket_get_stats()) come straight from the
     // kernel's own TPACKET_V3 ring-buffer counters - unlike the packet count
     // this process printed itself, 'packets_dropped' reflects frames the
     // kernel discarded because the ring was still full when they arrived

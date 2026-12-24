@@ -178,15 +178,13 @@ static int run_impl(const char* device_name, const char* bpf_filter, const char*
     }
     g_active_ctx = ctx; /* Ctrl+C now knows what to stop */
 
-    /* Static rather than on the stack - 64 KiB would be a lot to risk
-       there. One shared buffer is fine as long as run_impl is never
-       called from two threads at once (it isn't). */
-    static uint8_t buf[RAW_SOCKET_MAX_FRAME];
     int result = 0;
     for (;;) {
         uint32_t ts_seconds = 0;
         uint32_t ts_microseconds = 0;
-        int n = raw_socket_recv(ctx, buf, sizeof(buf), &ts_seconds, &ts_microseconds);
+        /* points into the kernel's ring; valid until the next iteration */
+        const uint8_t* frame = NULL;
+        int n = raw_socket_next_frame(ctx, &frame, &ts_seconds, &ts_microseconds);
         if (n == RAW_SOCKET_STOPPED) {
             break; /* stop requested: clean shutdown */
         }
@@ -196,7 +194,7 @@ static int run_impl(const char* device_name, const char* bpf_filter, const char*
         }
 
         if (pcap_file != NULL &&
-            write_pcap_record(pcap_file, buf, (uint32_t)n, ts_seconds, ts_microseconds) != 0) {
+            write_pcap_record(pcap_file, frame, (uint32_t)n, ts_seconds, ts_microseconds) != 0) {
             perror("fwrite");
             result = -1;
             break;
@@ -204,7 +202,7 @@ static int run_impl(const char* device_name, const char* bpf_filter, const char*
 
         /* Write-then-parse order is deliberate: the raw frame lands in
            the .pcap file even if the parser trips over it afterward. */
-        cb(buf, (uint32_t)n, ts_seconds, ts_microseconds, user_data);
+        cb(frame, (uint32_t)n, ts_seconds, ts_microseconds, user_data);
     }
 
     /* restoring the previous handler - its own former return value (the

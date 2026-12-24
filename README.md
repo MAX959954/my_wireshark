@@ -18,8 +18,8 @@ per packet — a minimal, educational take on what tools like Wireshark and tcpd
 - **Live capture** via `AF_PACKET` raw sockets in **`PACKET_MMAP`/`TPACKET_V3`** ring-buffer mode
   (`src/c/raw_socket.c`), with an interface picker at startup. The kernel and the process share a
   memory-mapped ring of frames; the kernel fills it without our involvement and we drain it with
-  `poll()` instead of one `recv()` per packet — no per-packet syscall, no per-packet copy out of the
-  socket buffer. Needs only `CAP_NET_RAW` (root, or `sudo setcap cap_net_raw+ep <binary>`) — no
+  `poll()` instead of one `recv()` per packet — no per-packet syscall, and the capture code reads
+  frames in place. The program makes one copy per frame: into the queue for the parse/print thread. Needs only `CAP_NET_RAW` (root, or `sudo setcap cap_net_raw+ep <binary>`) — no
   separate packet-capture driver/SDK required.
 - **`capture_backend_t` interface** (`src/c/capture_backend.h`) — a small vtable of function pointers
   (`list_devices`/`run`/`request_stop`) that `main.cpp` calls through instead of talking to
@@ -207,7 +207,7 @@ queue is bounded rather than unbounded on purpose: once full, `push()` blocks th
 instead of growing memory without limit or silently dropping frames itself — deliberate backpressure,
 not a substitute for the kernel's own ring buffer (which remains the last line of defense against
 genuine sustained overload). `src/tests/test_packet_queue.cpp` exercises the actual blocking/wakeup
-behavior with real `std::thread`s, and the whole test suite passes clean under ThreadSanitizer.
+behavior with real `std::thread`s, and CI runs the whole test suite under ThreadSanitizer.
 
 ## Capture statistics
 
@@ -215,7 +215,8 @@ behavior with real `std::thread`s, and the whole test suite passes clean under T
 the kernel also keeps its own counters for the ring buffer backing it, readable via
 `getsockopt(SOL_PACKET, PACKET_STATISTICS)` (`raw_socket_get_stats()` in `src/c/raw_socket.c`):
 
-- `tp_packets` - frames the kernel delivered into the ring for this socket.
+- `tp_packets` - every frame that reached this socket after the capture filter, *including* the
+  dropped ones (see `packet(7)`). `captured` in the summary is therefore `tp_packets - tp_drops`.
 - `tp_drops` - frames the kernel had to discard because every block in the ring was still full when
   they arrived, i.e. **this process couldn't keep up with the wire**. This is the number that turns
   "the capture looked fine" into "the capture kept up, measured" - a capture filter miss or a display

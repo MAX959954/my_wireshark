@@ -20,7 +20,7 @@ class Packet {
 
     virtual ~Packet() = default;
 
-    uint32_t timestamp_secods() const noexcept {
+    uint32_t timestamp_seconds() const noexcept {
         return ts_seconds_;
     }
     uint32_t timestamp_microseconds() const noexcept {
